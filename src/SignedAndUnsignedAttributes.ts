@@ -1,5 +1,4 @@
 import * as asn1js from "asn1js";
-import { toArrayBuffer } from "@peculiar/utils";
 import { Attribute, type AttributeJson } from "./Attribute";
 import { EMPTY_BUFFER, EMPTY_STRING } from "./constants";
 import { AsnError } from "./errors";
@@ -15,7 +14,11 @@ export interface ISignedAndUnsignedAttributes {
   type: number;
   attributes: Attribute[];
   /**
-   * Need to have it in order to successfully process with signature verification
+   * Encoding of the attributes received in a message.
+   *
+   * It is kept so the signature of a parsed message can be verified over the
+   * exact bytes that were signed. It is only a cache and must be checked
+   * against {@link attributes} before it is used.
    */
   encodedValue: ArrayBuffer;
 }
@@ -161,7 +164,9 @@ export class SignedAndUnsignedAttributes extends PkiObject implements ISignedAnd
 
     // Get internal properties from parsed schema
     this.type = asn1.result.idBlock.tagNumber;
-    this.encodedValue = toArrayBuffer(asn1.result.valueBeforeDecodeView);
+    // Always copy the received bytes. `valueBeforeDecodeView` can be a view of
+    // a larger message buffer, and the tag is changed to SET below.
+    this.encodedValue = asn1.result.valueBeforeDecodeView.slice().buffer;
 
     //#region Change type from "[0]" to "SET" accordingly to standard
     const encodedView = new Uint8Array(this.encodedValue);
@@ -177,7 +182,7 @@ export class SignedAndUnsignedAttributes extends PkiObject implements ISignedAnd
     //#endregion
   }
 
-  public toSchema(): asn1js.Sequence {
+  private buildSchema(): asn1js.Constructed {
     if (SignedAndUnsignedAttributes.compareWithDefault(TYPE, this.type) || SignedAndUnsignedAttributes.compareWithDefault(ATTRIBUTES, this.attributes))
       throw new Error('Incorrectly initialized "SignedAndUnsignedAttributes" class');
 
@@ -190,7 +195,6 @@ export class SignedAndUnsignedAttributes extends PkiObject implements ISignedAnd
       value = sortDerSetOf(value);
     }
 
-    //#region Construct and return new ASN.1 schema for this object
     return new asn1js.Constructed({
       optional: true,
       idBlock: {
@@ -199,7 +203,36 @@ export class SignedAndUnsignedAttributes extends PkiObject implements ISignedAnd
       },
       value,
     });
+  }
+
+  public toSchema(): asn1js.Sequence {
+    //#region Construct and return new ASN.1 schema for this object
+    return this.buildSchema() as unknown as asn1js.Sequence;
     //#endregion
+  }
+
+  /**
+   * Encodes the current attributes as the data covered by a CMS signature.
+   *
+   * RFC 5652, 5.4 requires the signature to cover the DER encoding of
+   * `SignedAttributes` (a `SET OF Attribute`), so values created in code are
+   * sorted. Values parsed from a message keep their received order, because
+   * their existing signature was calculated over that encoding.
+   *
+   * The result is always derived from {@link attributes}; it never reuses or
+   * mutates {@link encodedValue}. This makes each signature bound to the
+   * attributes it is created or verified with, even if the object is reused.
+   * @returns `SET OF Attribute` encoding
+   */
+  public encodeForSignature(): ArrayBuffer {
+    const encoded = this.buildSchema().toBER(false);
+
+    //#region Change type from "[0]" to "SET" accordingly to standard
+    const encodedView = new Uint8Array(encoded);
+    encodedView[0] = 0x31;
+    //#endregion
+
+    return encoded;
   }
 
   public toJSON(): SignedAndUnsignedAttributesJson {

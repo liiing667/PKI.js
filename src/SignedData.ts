@@ -1,5 +1,5 @@
 import * as asn1js from "asn1js";
-import { bytes, toUint8Array } from "@peculiar/utils";
+import { bytes } from "@peculiar/utils";
 import * as common from "./common";
 import { AlgorithmIdentifier, type AlgorithmIdentifierJson } from "./AlgorithmIdentifier";
 import { EncapsulatedContentInfo, type EncapsulatedContentInfoJson, type EncapsulatedContentInfoSchema } from "./EncapsulatedContentInfo";
@@ -854,7 +854,33 @@ export class SignedData extends PkiObject implements ISignedData {
             signerCertificateVerified: true,
           });
         }
-        data = signerInfo.signedAttrs.encodedValue;
+
+        // The signature must cover the attributes that are being verified.
+        // `encodedValue` is a cache of the received encoding and can be stale
+        // when a SignerInfo is reused (for instance by a service handling
+        // several messages). Never use it if it no longer matches `attributes`.
+        const signedAttrs = signerInfo.signedAttrs;
+        const encodedSignedAttrs = signedAttrs.encodeForSignature();
+
+        if (signedAttrs.encodedValue.byteLength !== 0) {
+          if (!bytes.equal(encodedSignedAttrs, signedAttrs.encodedValue)) {
+            throw new SignedDataVerifyError({
+              date: checkDate,
+              code: 15,
+              message: "Error during verification: Signed attributes do not match their encoded value",
+              signatureVerified: null,
+              signerCertificate: signerCert,
+              timestampSerial,
+              signerCertificateVerified: true,
+            });
+          }
+
+          data = signedAttrs.encodedValue;
+        } else {
+          // The attributes were built in memory and have not been parsed from
+          // a message yet, so encode them now.
+          data = encodedSignedAttrs;
+        }
       }
       //#endregion
 
@@ -947,15 +973,11 @@ export class SignedData extends PkiObject implements ISignedData {
 
     //#region Create TBS data for signing
     if (signerInfo.signedAttrs) {
-      if (signerInfo.signedAttrs.encodedValue.byteLength !== 0) data = signerInfo.signedAttrs.encodedValue;
-      else {
-        data = signerInfo.signedAttrs.toSchema().toBER();
-
-        //#region Change type from "[0]" to "SET" accordingly to standard
-        const view = toUint8Array(data);
-        view[0] = 0x31;
-        //#endregion
-      }
+      // Always encode the current attributes. `encodedValue` belongs to the
+      // message the attributes were parsed from and may be stale when the same
+      // SignerInfo is reused for another message.
+      signerInfo.signedAttrs.encodedValue = EMPTY_BUFFER;
+      data = signerInfo.signedAttrs.encodeForSignature();
     } else {
       const eContent = this.encapContentInfo.eContent;
       if (eContent) // Attached data
