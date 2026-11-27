@@ -18,7 +18,21 @@ export interface EncapsulatedContentInfoJson {
   eContent?: asn1js.OctetStringJson;
 }
 
-export type EncapsulatedContentInfoParameters = PkiObjectParameters & Partial<IEncapsulatedContentInfo>;
+export interface EncapsulatedContentInfoSplit {
+  /**
+   * Disables splitting a primitive `eContent` OCTET STRING into a constructed one.
+   *
+   * By default a primitive OCTET STRING is re-encoded as a constructed OCTET
+   * STRING (tag `0x24`, value split into pieces). That is valid BER but not DER,
+   * and the round trip changes the encoded bytes. Set this flag to keep the
+   * OCTET STRING in its original (DER, primitive `0x04`) form, which is required
+   * for example for a time-stamp token whose signature was produced over the
+   * `TSTInfo` carried in `eContent`.
+   */
+  disableSplit?: boolean;
+}
+
+export type EncapsulatedContentInfoParameters = PkiObjectParameters & Partial<IEncapsulatedContentInfo> & EncapsulatedContentInfoSplit;
 
 export type EncapsulatedContentInfoSchema = Schema.SchemaParameters<{
   eContentType?: string;
@@ -46,7 +60,7 @@ export class EncapsulatedContentInfo extends PkiObject implements IEncapsulatedC
       this.eContent = parameters[E_CONTENT] ?? EncapsulatedContentInfo.defaultValues(E_CONTENT);
       if (this.eContent.idBlock.tagClass === 1 && this.eContent.idBlock.tagNumber === 4) {
         //#region Divide OCTET STRING value down to small pieces
-        if (this.eContent.idBlock.isConstructed === false) {
+        if (this.eContent.idBlock.isConstructed === false && !parameters.disableSplit) {
           const constrString = new asn1js.OctetString({
             idBlock: { isConstructed: true },
             isConstructed: true,
