@@ -41,6 +41,16 @@ const CHECK_DATE = "checkDate";
 const FIND_ORIGIN = "findOrigin";
 const FIND_ISSUER = "findIssuer";
 
+/**
+ * Upper bound on the number of expansion steps while building candidate
+ * certificate paths. Enumerating every simple path through a set of
+ * mutually-issued (cross-signed) certificates is exponential in the worst
+ * case (RFC 4158, section 5.2), so without a bound such certificate sets
+ * keep the engine busy forever. Reaching the bound makes the search stop
+ * with the candidates found so far instead of hanging.
+ */
+const MAX_PATH_BUILDER_STEPS = 1024;
+
 export enum ChainValidationCode {
   unknown = -1,
   success = 0,
@@ -632,66 +642,56 @@ export class CertificateChainValidationEngine {
     const localCerts: Certificate[] = [];
 
     //#region Building certificate path
-    // `branch` holds the certificates already on the current path (leaf
-    // first), so that issuer cycles such as A -> B -> A are pruned
-    // (RFC 4158, section 5.2) without hiding cross-signed alternatives
-    // on other branches.
-    const buildPath = async (certificate: Certificate, crypto: common.ICryptoEngine, branch: Certificate[] = []): Promise<Certificate[][]> => {
+    // Candidate paths are built breadth-first (leaf first), so shorter
+    // paths are produced before longer ones. Issuer cycles such as
+    // A -> B -> A are pruned per path (RFC 4158, section 5.2) without
+    // hiding cross-signed alternatives on other branches, and the total
+    // number of expansion steps is bounded by MAX_PATH_BUILDER_STEPS, so
+    // mutually-issued certificate sets and dead ends cannot make the
+    // search run forever.
+    const buildPath = async (certificate: Certificate, crypto: common.ICryptoEngine): Promise<Certificate[][]> => {
       const result: Certificate[][] = [];
-      const currentBranch = [...branch, certificate];
 
-      // Aux function checking array for unique elements
-      function checkUnique(array: Certificate[]): boolean {
-        let unique = true;
+      // A work item: `cert` is the next certificate to expand and `path`
+      // is the chain of certificates from the leaf (inclusive) to `cert`
+      // (exclusive), used both for cycle detection and for assembling the
+      // resulting candidate paths. The leaf is only added to `path` once
+      // the search moves on to its issuers.
+      const queue: { cert: Certificate; path: Certificate[] }[] = [{ cert: certificate, path: [] }];
+      let steps = MAX_PATH_BUILDER_STEPS;
 
-        for (let i = 0; i < array.length; i++) {
-          for (let j = 0; j < array.length; j++) {
-            if (j === i) continue;
+      while (queue.length !== 0 && steps > 0) {
+        const { cert, path } = queue.shift() as { cert: Certificate; path: Certificate[] };
+        steps--;
 
-            if (array[i] === array[j]) {
-              unique = false;
-              break;
-            }
+        if (isTrusted(cert, this.trustedCerts)) {
+          // A trusted certificate terminates the path. The leaf itself is
+          // reported when it is the trusted certificate.
+          const fullPath = [...path, cert];
+          result.push(path.length === 0 ? fullPath : fullPath.slice(1));
+          continue;
+        }
+
+        // Dead end: the branch is dropped when no issuer is found, so the
+        // remaining candidates can still be tried (RFC 4158). The top-level
+        // check below reports the error when no candidate leads anywhere.
+        const findIssuerResult = await this.findIssuer(cert, this, crypto);
+
+        for (let i = 0; i < findIssuerResult.length; i++) {
+          const issuer = findIssuerResult[i];
+
+          if (bytes.equal(issuer.tbsView, cert.tbsView)) {
+            // A self-signed certificate terminates the path
+            result.push(path.length === 0 ? [issuer] : [...path.slice(1), issuer]);
+            continue;
           }
 
-          if (!unique) break;
-        }
+          if (path.some((o) => bytes.equal(o.tbsView, issuer.tbsView))) {
+            // Cycle: this issuer is already on the current path
+            continue;
+          }
 
-        return unique;
-      }
-
-      if (isTrusted(certificate, this.trustedCerts)) {
-        return [[certificate]];
-      }
-
-      const findIssuerResult = await this.findIssuer(certificate, this, crypto);
-      if (findIssuerResult.length === 0) {
-        // Dead end: return no paths, so the caller can still try its other
-        // candidate issuers (RFC 4158). The top-level check below reports
-        // the error when no candidate leads anywhere.
-        return [];
-      }
-
-      for (let i = 0; i < findIssuerResult.length; i++) {
-        if (bytes.equal(findIssuerResult[i].tbsView, certificate.tbsView)) {
-          result.push([findIssuerResult[i]]);
-          continue;
-        }
-
-        const issuer = findIssuerResult[i];
-        if (currentBranch.some((o) => bytes.equal(o.tbsView, issuer.tbsView))) {
-          // Cycle: this issuer is already on the current path
-          continue;
-        }
-
-        const buildPathResult = await buildPath(issuer, crypto, currentBranch);
-
-        for (let j = 0; j < buildPathResult.length; j++) {
-          const copy = buildPathResult[j].slice();
-          copy.splice(0, 0, findIssuerResult[i]);
-
-          if (checkUnique(copy)) result.push(copy);
-          else result.push(buildPathResult[j]);
+          queue.push({ cert: issuer, path: [...path, cert] });
         }
       }
 

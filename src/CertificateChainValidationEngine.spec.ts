@@ -160,4 +160,53 @@ describe("CertificateChainValidationEngine", () => {
       }, 10000);
     }
   });
+
+  describe("path building with a dense set of mutually-issued certificates", () => {
+    // Five "ICA A" and five "ICA B" certificates, every one cross-signed by
+    // the other CA. Enumerating all simple paths through this graph is
+    // exponential, so path building must fail (or succeed) in bounded time.
+    let trustRoot: pkijs.Certificate;
+    let icaAByTrustRoot: pkijs.Certificate;
+    const crossCerts: pkijs.Certificate[] = [];
+    let endEntity: pkijs.Certificate;
+
+    beforeAll(async () => {
+      const crypto = pkijs.getCrypto(true);
+      const algorithm = {
+        name: "ECDSA",
+        namedCurve: "P-256",
+      };
+      const generateKey = () => crypto.generateKey(algorithm, true, ["sign", "verify"]) as Promise<CryptoKeyPair>;
+      const [rootKeys, aKeys, bKeys, endEntityKeys] = await Promise.all([generateKey(), generateKey(), generateKey(), generateKey()]);
+
+      trustRoot = await createCertificate("TrustRoot", "TrustRoot", rootKeys.publicKey, rootKeys.privateKey, true);
+      for (let i = 0; i < 5; i++) {
+        crossCerts.push(await createCertificate("ICA A", "ICA B", aKeys.publicKey, bKeys.privateKey, true));
+        crossCerts.push(await createCertificate("ICA B", "ICA A", bKeys.publicKey, aKeys.privateKey, true));
+      }
+      // A trusted bypass: the same "ICA A" CA also cross-signed by the trust root
+      icaAByTrustRoot = await createCertificate("ICA A", "TrustRoot", aKeys.publicKey, rootKeys.privateKey, true);
+      endEntity = await createCertificate("EE", "ICA A", endEntityKeys.publicKey, aKeys.privateKey, false);
+    });
+
+    it("fails without hanging when no issuer leads to a trusted certificate", async () => {
+      const result = await new pkijs.CertificateChainValidationEngine({
+        trustedCerts: [],
+        certs: [...crossCerts, endEntity],
+        checkDate,
+      }).verify();
+      assert.isFalse(result.result);
+      assert.equal(result.resultCode, pkijs.ChainValidationCode.noValidPath);
+    }, 20000);
+
+    it("finds the trusted bypass without hanging", async () => {
+      const result = await new pkijs.CertificateChainValidationEngine({
+        trustedCerts: [trustRoot],
+        certs: [...crossCerts, icaAByTrustRoot, endEntity],
+        checkDate,
+      }).verify();
+      assert.isTrue(result.result, result.resultMessage);
+      assert.deepEqual(result.certificatePath, [endEntity, icaAByTrustRoot, trustRoot]);
+    }, 20000);
+  });
 });
